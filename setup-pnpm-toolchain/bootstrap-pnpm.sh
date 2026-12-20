@@ -48,6 +48,9 @@ if [[ "$planned_mode" == "self-hosted-shared" ]]; then
     fi
   fi
   host_bootstrap="${FLEET_PNPM_BOOTSTRAP:-${CI_PNPM_BOOTSTRAP:-}}"
+  if [[ -z "$host_bootstrap" && -x /usr/local/sbin/ci-pnpm-store-bootstrap ]]; then
+    host_bootstrap="/usr/local/sbin/ci-pnpm-store-bootstrap"
+  fi
   if [[ -n "$managed_node_root" ]]; then
     allow_corepack_fallback=false
   fi
@@ -63,12 +66,20 @@ if [[ "${FLEET_BOOTSTRAP_PLAN_ONLY:-0}" == "1" ]]; then
   exit 0
 fi
 
-test "$(node -p 'process.versions.node')" = "$FLEET_NODE_VERSION"
+export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+actual_node_version="$(node -p 'process.versions.node')"
+if [[ "$actual_node_version" != "$FLEET_NODE_VERSION" ]]; then
+  printf 'bootstrap-pnpm: Node.js version mismatch: expected %s, got %s\n' "$FLEET_NODE_VERSION" "$actual_node_version" >&2
+  exit 1
+fi
 mkdir -p "$corepack_home" "$store_dir"
 export COREPACK_HOME="$corepack_home"
 
 if [[ -n "$host_bootstrap" ]]; then
-  test -x "$host_bootstrap"
+  if [[ ! -x "$host_bootstrap" ]]; then
+    printf 'bootstrap-pnpm: host bootstrap helper is not executable: %s\n' "$host_bootstrap" >&2
+    exit 1
+  fi
   host_bootstrap_args=()
   if [[ "$store_dir" != "$physical_store_dir" ]]; then
     host_bootstrap_args=(--access-only)
@@ -82,26 +93,43 @@ if [[ -n "$host_bootstrap" ]]; then
 fi
 
 corepack_cmd=(corepack)
+current_corepack_version="$(corepack --version 2>/dev/null || true)"
 if [[ -n "$managed_node_root" ]]; then
   managed_node="$managed_node_root/bin/node"
   managed_corepack_js="$managed_node_root/lib/node_modules/corepack/dist/corepack.js"
-  test -x "$managed_node"
-  test -f "$managed_corepack_js"
-  test "$("$managed_node" -p 'process.versions.node')" = "$FLEET_NODE_VERSION"
-  test "$("$managed_node" "$managed_corepack_js" --version)" = "$FLEET_COREPACK_VERSION"
+  if [[ ! -x "$managed_node" || ! -f "$managed_corepack_js" ]]; then
+    printf 'bootstrap-pnpm: managed node/corepack missing under %s\n' "$managed_node_root" >&2
+    exit 1
+  fi
+  managed_node_actual="$("$managed_node" -p 'process.versions.node')"
+  managed_corepack_actual="$("$managed_node" "$managed_corepack_js" --version)"
+  if [[ "$managed_node_actual" != "$FLEET_NODE_VERSION" || "$managed_corepack_actual" != "$FLEET_COREPACK_VERSION" ]]; then
+    printf 'bootstrap-pnpm: managed toolchain mismatch: node=%s (want %s) corepack=%s (want %s)\n' \
+      "$managed_node_actual" "$FLEET_NODE_VERSION" "$managed_corepack_actual" "$FLEET_COREPACK_VERSION" >&2
+    exit 1
+  fi
   corepack_cmd=("$managed_node" "$managed_corepack_js")
   printf '%s\n' "$managed_node_root/bin" >> "$GITHUB_PATH"
-elif ! command -v corepack >/dev/null 2>&1 || [[ "$(corepack --version)" != "$FLEET_COREPACK_VERSION" ]]; then
+elif ! command -v corepack >/dev/null 2>&1 || [[ "$current_corepack_version" != "$FLEET_COREPACK_VERSION" ]]; then
   if [[ "$allow_corepack_fallback" != "true" ]]; then
-    printf 'host Corepack mismatch after bootstrap: expected %s\n' "$FLEET_COREPACK_VERSION" >&2
+    printf 'bootstrap-pnpm: host Corepack mismatch after bootstrap: expected %s, got %s\n' \
+      "$FLEET_COREPACK_VERSION" "${current_corepack_version:-<missing>}" >&2
     exit 1
   fi
   corepack_prefix="${RUNNER_TEMP}/corepack-runtime"
   npm --prefix "$corepack_prefix" --force --ignore-scripts --no-audit --no-fund install \
     "corepack@$FLEET_COREPACK_VERSION"
   corepack_js="$corepack_prefix/node_modules/corepack/dist/corepack.js"
-  test -f "$corepack_js"
-  test "$(node "$corepack_js" --version)" = "$FLEET_COREPACK_VERSION"
+  if [[ ! -f "$corepack_js" ]]; then
+    printf 'bootstrap-pnpm: fallback corepack.js missing at %s\n' "$corepack_js" >&2
+    exit 1
+  fi
+  fallback_corepack_version="$(node "$corepack_js" --version)"
+  if [[ "$fallback_corepack_version" != "$FLEET_COREPACK_VERSION" ]]; then
+    printf 'bootstrap-pnpm: fallback corepack mismatch: expected %s, got %s\n' \
+      "$FLEET_COREPACK_VERSION" "$fallback_corepack_version" >&2
+    exit 1
+  fi
   corepack_cmd=(node "$corepack_js")
   printf '%s\n' "$corepack_prefix/node_modules/.bin" >> "$GITHUB_PATH"
 fi
@@ -113,7 +141,12 @@ if [[ "$activate_global_package_manager" == "true" ]]; then
   "${corepack_cmd[@]}" enable --install-directory "$shim_dir" pnpm
 else
   # Invoke the exact verified descriptor without mutating shared Corepack activation or the workspace.
-  test "$("${corepack_cmd[@]}" "$FLEET_PACKAGE_MANAGER" --version)" = "$FLEET_PNPM_VERSION"
+  actual_pm_version="$("${corepack_cmd[@]}" "$FLEET_PACKAGE_MANAGER" --version)"
+  if [[ "$actual_pm_version" != "$FLEET_PNPM_VERSION" ]]; then
+    printf 'bootstrap-pnpm: corepack %s --version mismatch: expected %s, got %s\n' \
+      "$FLEET_PACKAGE_MANAGER" "$FLEET_PNPM_VERSION" "$actual_pm_version" >&2
+    exit 1
+  fi
   shim_file="$(mktemp "$shim_dir/.pnpm.XXXXXXXX")"
   {
     printf '#!/usr/bin/env bash\nexec'
@@ -123,7 +156,12 @@ else
   chmod 0755 "$shim_file"
   mv -f -- "$shim_file" "$shim_dir/pnpm"
 fi
-test "$("$shim_dir/pnpm" --version)" = "$FLEET_PNPM_VERSION"
+actual_shim_version="$("$shim_dir/pnpm" --version)"
+if [[ "$actual_shim_version" != "$FLEET_PNPM_VERSION" ]]; then
+  printf 'bootstrap-pnpm: pnpm shim --version mismatch: expected %s, got %s\n' \
+    "$FLEET_PNPM_VERSION" "$actual_shim_version" >&2
+  exit 1
+fi
 
 {
   printf 'COREPACK_HOME=%s\n' "$corepack_home"

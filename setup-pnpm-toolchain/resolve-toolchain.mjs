@@ -124,23 +124,6 @@ export async function resolveCachePlan(requestedProfile, env = process.env) {
     };
   }
 
-  // Self-hosted shared profile (explicit "self-hosted-shared" or runner-specific alias in .fleet.json).
-  // If running on a GitHub-hosted runner with no shared cache env vars, degrade cleanly to ephemeral-hosted.
-  if (!sharedEnvAvailable && !isSelfHosted) {
-    const ephemeral = profiles["ephemeral-hosted"];
-    const storeDir = expandPath(ephemeral.store, env);
-    const corepackHome = expandPath(ephemeral.corepack, env);
-    return {
-      cacheProfile: "ephemeral-hosted",
-      effectiveMode: "ephemeral-hosted",
-      enableGlobalVirtualStore: ephemeral.gvs,
-      storeDir,
-      physicalStoreDir: storeDir,
-      corepackHome,
-      shared: ephemeral.sharedWrites,
-    };
-  }
-
   const configuredStore =
     optionalString(env.FLEET_PNPM_STORE_DIR) ||
     optionalString(env.CI_PNPM_STORE_DIR) ||
@@ -154,10 +137,21 @@ export async function resolveCachePlan(requestedProfile, env = process.env) {
     optionalString(env.CI_COREPACK_HOME) ||
     optionalString(env.COREPACK_HOME);
 
+  // Degrade cleanly to ephemeral-hosted whenever no shared store env var is injected
+  // (e.g., GitHub-hosted runners OR Docker container jobs running on self-hosted runners).
   if (!configuredStore) {
-    throw new Error(
-      `self-hosted cache profile "${effectiveProfile}" requires FLEET_PNPM_STORE_DIR (or CI_PNPM_STORE_DIR / PNPM_CONFIG_STORE_DIR) from the runner environment`,
-    );
+    const ephemeral = profiles["ephemeral-hosted"];
+    const storeDir = expandPath(ephemeral.store, env);
+    const corepackHome = expandPath(ephemeral.corepack, env);
+    return {
+      cacheProfile: "ephemeral-hosted",
+      effectiveMode: "ephemeral-hosted",
+      enableGlobalVirtualStore: ephemeral.gvs,
+      storeDir,
+      physicalStoreDir: storeDir,
+      corepackHome,
+      shared: ephemeral.sharedWrites,
+    };
   }
   const corepackHome = configuredCorepack || expandPath("${RUNNER_TEMP}/corepack", env);
   const gvsDisabled = env.FLEET_DISABLE_GVS === "1" || env.PNPM_CONFIG_ENABLE_GLOBAL_VIRTUAL_STORE === "false";
