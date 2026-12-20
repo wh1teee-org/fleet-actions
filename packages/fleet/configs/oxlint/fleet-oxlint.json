@@ -1,0 +1,8 @@
+{
+  "categories": {
+    "correctness": "error"
+  },
+  "options": {
+    "maxWarnings": 0
+  }
+}

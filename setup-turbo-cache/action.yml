@@ -1,0 +1,58 @@
+name: Setup signed Turbo cache
+description: Configure repository-namespaced local or signed remote Turbo cache from .fleet.json and runner environment
+
+inputs:
+  workspace-dir:
+    description: Repository workspace, absolute or relative to github.workspace
+    required: false
+    default: .
+  local-only:
+    description: Force local-only Turbo cache ("auto", "true", or "false")
+    required: false
+    default: auto
+  api-url:
+    description: Optional Turbo remote cache API URL override
+    required: false
+    default: ""
+  team:
+    description: Optional Turbo team/namespace override
+    required: false
+    default: ""
+
+outputs:
+  cache-dir:
+    description: Resolved local Turbo cache directory
+    value: ${{ steps.resolve.outputs.cache-dir }}
+  remote-mode:
+    description: Resolved Turbo cache mode (local-only or read-write)
+    value: ${{ steps.resolve.outputs.remote-mode }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve Turbo cache contract
+      id: resolve
+      shell: bash
+      env:
+        FLEET_WORKSPACE_INPUT: ${{ inputs.workspace-dir }}
+        FLEET_TURBO_LOCAL_ONLY_INPUT: ${{ inputs.local-only }}
+        FLEET_TURBO_API_OVERRIDE: ${{ inputs.api-url }}
+        FLEET_TURBO_TEAM_OVERRIDE: ${{ inputs.team }}
+        FLEET_TURBO_LOCAL_ONLY: ${{ env.FLEET_TURBO_LOCAL_ONLY || (github.event_name == 'pull_request' && '1' || '0') }}
+      run: |
+        set -euo pipefail
+        workspace_input="${FLEET_WORKSPACE_INPUT:-.}"
+        if [[ "$workspace_input" = /* ]]; then
+          workspace="$workspace_input"
+        else
+          workspace="$GITHUB_WORKSPACE/$workspace_input"
+        fi
+        workspace="$(realpath -m "$workspace")"
+        export FLEET_WORKSPACE="$workspace"
+        result="$(node "$GITHUB_ACTION_PATH/resolve-turbo-cache.mjs" --github-env)"
+        printf '%s\n' "$result"
+        node -e '
+          const plan = JSON.parse(process.argv[1]);
+          const fs = require("node:fs");
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `cache-dir=${plan.cacheDir}\nremote-mode=${plan.remoteMode}\n`);
+        ' "$result"

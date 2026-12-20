@@ -1,0 +1,258 @@
+name: Setup fleet pnpm dependencies
+description: Activate exact toolchain from native manifests and materialize frozen pnpm dependencies
+
+inputs:
+  workspace-dir:
+    description: Repository workspace, absolute or relative to github.workspace
+    required: false
+    default: .
+  network-policy:
+    description: Dependency network policy (offline-only or prefer-offline)
+    required: false
+    default: prefer-offline
+  setup-turbo-cache:
+    description: Configure Turbo local or signed remote cache from .fleet.json
+    required: false
+    default: "false"
+  cache-profile:
+    description: Optional cache profile override (self-hosted-shared, ephemeral-hosted, external-untrusted, macos-local)
+    required: false
+    default: ""
+  corepack-version:
+    description: Optional Corepack version override
+    required: false
+    default: ""
+
+outputs:
+  workspace:
+    description: Absolute repository workspace
+    value: ${{ steps.workspace.outputs.workspace }}
+  node-version:
+    description: Exact resolved Node.js version
+    value: ${{ steps.resolve.outputs.node-version }}
+  pnpm-version:
+    description: Exact resolved pnpm version
+    value: ${{ steps.resolve.outputs.pnpm-version }}
+  corepack-version:
+    description: Exact resolved Corepack version
+    value: ${{ steps.resolve.outputs.corepack-version }}
+  cache-profile:
+    description: Resolved cache profile
+    value: ${{ steps.resolve.outputs.cache-profile }}
+  store-dir:
+    description: Resolved pnpm store directory
+    value: ${{ steps.resolve.outputs.store-dir }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve repository workspace
+      id: workspace
+      shell: bash
+      env:
+        FLEET_WORKSPACE_INPUT: ${{ inputs.workspace-dir }}
+      run: |
+        set -euo pipefail
+        workspace_input="${FLEET_WORKSPACE_INPUT:-.}"
+        if [[ "$workspace_input" = /* ]]; then
+          workspace="$workspace_input"
+        else
+          workspace="$GITHUB_WORKSPACE/$workspace_input"
+        fi
+        workspace="$(realpath -m "$workspace")"
+        if [[ ! -d "$workspace" || ! -f "$workspace/package.json" || ! -f "$workspace/.node-version" ]]; then
+          printf 'invalid workspace (requires package.json and .node-version): %s\n' "$workspace" >&2
+          exit 1
+        fi
+        printf 'workspace=%s\n' "$workspace" >> "$GITHUB_OUTPUT"
+
+    - name: Prepare fleet temp directory
+      shell: bash
+      env:
+        FLEET_CACHE_PROFILE_OVERRIDE: ${{ inputs.cache-profile }}
+      run: |
+        set -euo pipefail
+        if [[ "${FLEET_CACHE_PROFILE_OVERRIDE:-}" == "external-untrusted" || "${FLEET_CACHE_PROFILE_OVERRIDE:-}" == "ephemeral-hosted" ]]; then
+          exit 0
+        fi
+        if [[ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" || "$(uname -s)" != "Linux" ]]; then
+          exit 0
+        fi
+
+        fleet_tmp_root="${FLEET_CI_TMP_ROOT:-}"
+        cache_root="${FLEET_CACHE_ROOT:-${CACHE_PHYSICAL_ROOT:-}}"
+        if [[ -z "$cache_root" ]]; then
+          physical_store="${FLEET_PNPM_PHYSICAL_STORE_DIR:-${CI_PNPM_PHYSICAL_STORE_DIR:-}}"
+          if [[ -n "$physical_store" ]]; then
+            cache_root="$(dirname "$(dirname "$physical_store")")"
+          fi
+        fi
+        if [[ -z "$fleet_tmp_root" && -n "$cache_root" && -d "$cache_root/tmp" ]]; then
+          fleet_tmp_root="$cache_root/tmp"
+        fi
+        if [[ -z "$fleet_tmp_root" ]]; then
+          exit 0
+        fi
+        if [[ -z "$cache_root" ]]; then
+          cache_root="$(dirname "$fleet_tmp_root")"
+        fi
+
+        if [[ ! -d "$fleet_tmp_root" || ! -w "$fleet_tmp_root" || ! -x "$fleet_tmp_root" ]]; then
+          printf 'fleet job temp root is unavailable or not writable: %s\n' "$fleet_tmp_root" >&2
+          exit 1
+        fi
+
+        fleet_tmp_device="$(findmnt -n -o MAJ:MIN --target "$fleet_tmp_root")"
+        cache_root_device="$(findmnt -n -o MAJ:MIN --target "$cache_root")"
+        if [[ -z "$fleet_tmp_device" || -z "$cache_root_device" || "$fleet_tmp_device" != "$cache_root_device" ]]; then
+          printf 'fleet temp root must use the managed cache filesystem: cache=%s temp=%s\n' \
+            "${cache_root_device:-<unknown>}" "${fleet_tmp_device:-<unknown>}" >&2
+          exit 1
+        fi
+
+        fleet_tmp_metadata="$(stat -c '%u:%g:%a' "$fleet_tmp_root")"
+        IFS=: read -r fleet_tmp_uid fleet_tmp_gid fleet_tmp_mode <<< "$fleet_tmp_metadata"
+        fleet_runner_groups=" $(id -G) "
+        if [[ "$fleet_tmp_uid" != "0" || "$fleet_tmp_mode" != "3730" || \
+          "$fleet_runner_groups" != *" $fleet_tmp_gid "* ]]; then
+          printf 'fleet job temp root metadata mismatch: expected uid=0 mode=3730 and gid in runner groups, got %s groups=%s\n' \
+            "$fleet_tmp_metadata" "$fleet_runner_groups" >&2
+          exit 1
+        fi
+
+        job_tmp="$(mktemp -d "$fleet_tmp_root/fleet-job.XXXXXXXXXXXX")"
+        chmod 0700 "$job_tmp"
+        chmod g-s "$job_tmp"
+        job_tmp_metadata="$(stat -c '%u:%a' "$job_tmp")"
+        if [[ "$job_tmp_metadata" != "$(id -u):700" ]]; then
+          rm -rf -- "$job_tmp"
+          printf 'job temp directory metadata mismatch: expected uid=%s mode=700, got %s\n' \
+            "$(id -u)" "$job_tmp_metadata" >&2
+          exit 1
+        fi
+        printf 'TMPDIR=%s\n' "$job_tmp" >> "$GITHUB_ENV"
+        printf 'TMP=%s\n' "$job_tmp" >> "$GITHUB_ENV"
+        printf 'TEMP=%s\n' "$job_tmp" >> "$GITHUB_ENV"
+        printf 'FLEET_JOB_TMP=%s\n' "$job_tmp" >> "$GITHUB_ENV"
+        printf 'FLEET_JOB_TMP_ROOT=%s\n' "$fleet_tmp_root" >> "$GITHUB_ENV"
+
+    - name: Register fleet temp cleanup
+      if: ${{ env.FLEET_JOB_TMP != '' }}
+      uses: wh1teee-org/fleet-actions/job-temp-cleanup@b77ca45815b9002bce9fcf48104f6b248847dfc7 # v2
+      with:
+        path: ${{ env.FLEET_JOB_TMP }}
+        root: ${{ env.FLEET_JOB_TMP_ROOT }}
+
+    - name: Setup exact Node.js
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      with:
+        node-version-file: ${{ inputs.workspace-dir }}/.node-version
+        check-latest: false
+        package-manager-cache: false
+
+    - name: Resolve native toolchain manifests and verify Node.js runtime
+      id: resolve
+      shell: bash
+      env:
+        FLEET_CACHE_PROFILE_OVERRIDE: ${{ inputs.cache-profile }}
+        FLEET_COREPACK_VERSION_OVERRIDE: ${{ inputs.corepack-version }}
+        FLEET_WORKSPACE: ${{ steps.workspace.outputs.workspace }}
+      run: |
+        set -euo pipefail
+        node "$GITHUB_ACTION_PATH/../setup-pnpm-toolchain/resolve-toolchain.mjs" \
+          --github-output "$GITHUB_OUTPUT" --assert-node
+
+    - name: Bootstrap exact pnpm
+      shell: bash
+      env:
+        FLEET_CACHE_PROFILE: ${{ steps.resolve.outputs.cache-profile }}
+        FLEET_COREPACK_VERSION: ${{ steps.resolve.outputs.corepack-version }}
+        FLEET_NODE_VERSION: ${{ steps.resolve.outputs.node-version }}
+        FLEET_PACKAGE_MANAGER: ${{ steps.resolve.outputs.package-manager }}
+        FLEET_PNPM_VERSION: ${{ steps.resolve.outputs.pnpm-version }}
+        FLEET_WORKSPACE: ${{ steps.workspace.outputs.workspace }}
+      run: |
+        set -euo pipefail
+        "$GITHUB_ACTION_PATH/../setup-pnpm-toolchain/bootstrap-pnpm.sh"
+
+    - name: Verify Node.js, Corepack, pnpm and cache topology
+      shell: bash
+      env:
+        FLEET_EXPECTED_STORE_DIR: ${{ env.FLEET_PNPM_STORE_DIR }}
+        FLEET_CACHE_PROFILE_OVERRIDE: ${{ inputs.cache-profile }}
+        FLEET_COREPACK_VERSION_OVERRIDE: ${{ inputs.corepack-version }}
+        FLEET_WORKSPACE: ${{ steps.workspace.outputs.workspace }}
+      run: |
+        set -euo pipefail
+        node "$GITHUB_ACTION_PATH/../setup-pnpm-toolchain/resolve-toolchain.mjs" \
+          --assert-runtime --assert-pnpm
+
+    - name: Prepare dependency environment
+      shell: bash
+      working-directory: ${{ steps.workspace.outputs.workspace }}
+      env:
+        FLEET_WORKSPACE: ${{ steps.workspace.outputs.workspace }}
+      run: |
+        set -euo pipefail
+        node "$GITHUB_ACTION_PATH/install.mjs" --prepare-environment
+
+    - name: Prepare canonical pnpm store mutex
+      shell: bash
+      env:
+        FLEET_STORE_DIR: ${{ env.FLEET_PNPM_STORE_DIR }}
+        FLEET_PHYSICAL_STORE_DIR: ${{ env.FLEET_PNPM_PHYSICAL_STORE_DIR }}
+        FLEET_CACHE_PROFILE: ${{ steps.resolve.outputs.cache-profile }}
+      run: |
+        set -euo pipefail
+        lock_policy=isolated
+        system_lock_root=""
+        if [[ "$FLEET_CACHE_PROFILE" != "ephemeral-hosted" && \
+              "$FLEET_CACHE_PROFILE" != "external-untrusted" && \
+              "$FLEET_CACHE_PROFILE" != "macos-local" && \
+              -n "${FLEET_CI_CACHE_GID:-}" ]]; then
+          lock_policy=system
+          system_lock_root="${FLEET_PNPM_LOCK_SYSTEM_ROOT:-$(dirname "$FLEET_PHYSICAL_STORE_DIR")}"
+        fi
+        if [[ -n "$system_lock_root" ]]; then
+          node "$GITHUB_ACTION_PATH/pnpm-store-lock.mjs" prepare \
+            "$lock_policy" "$FLEET_STORE_DIR" "$GITHUB_ENV" "$system_lock_root"
+        else
+          node "$GITHUB_ACTION_PATH/pnpm-store-lock.mjs" prepare \
+            "$lock_policy" "$FLEET_STORE_DIR" "$GITHUB_ENV"
+        fi
+
+    - name: Materialize frozen dependencies
+      shell: bash
+      env:
+        FLEET_CACHE_PROFILE: ${{ steps.resolve.outputs.cache-profile }}
+        FLEET_NETWORK_POLICY: ${{ inputs.network-policy }}
+        FLEET_SETUP_TURBO_CACHE: ${{ inputs.setup-turbo-cache }}
+        FLEET_WORKSPACE: ${{ steps.workspace.outputs.workspace }}
+      run: |
+        set -euo pipefail
+        node "$GITHUB_ACTION_PATH/install.mjs"
+
+    - name: Configure Turbo cache
+      if: ${{ inputs.setup-turbo-cache == 'true' }}
+      shell: bash
+      working-directory: ${{ steps.workspace.outputs.workspace }}
+      env:
+        FLEET_TURBO_LOCAL_ONLY: ${{ env.FLEET_TURBO_LOCAL_ONLY || (github.event_name == 'pull_request' && '1' || '0') }}
+        FLEET_WORKSPACE: ${{ steps.workspace.outputs.workspace }}
+      run: |
+        set -euo pipefail
+        node "$GITHUB_ACTION_PATH/../setup-turbo-cache/resolve-turbo-cache.mjs" --github-env
+
+    - name: Print exact fleet versions
+      shell: bash
+      env:
+        FLEET_WORKSPACE: ${{ steps.workspace.outputs.workspace }}
+      run: |
+        set -euo pipefail
+        cd "$FLEET_WORKSPACE"
+        printf 'node=%s corepack=%s pnpm=%s store=%s gvs=%s\n' \
+          "$(node -p 'process.versions.node')" \
+          "$(corepack --version)" \
+          "$(pnpm --version)" \
+          "$(pnpm store path)" \
+          "$(pnpm config get enable-global-virtual-store)"

@@ -1,0 +1,14 @@
+{
+  "name": "fleet-actions",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "test:shell": "bash -n setup-pnpm-toolchain/bootstrap-pnpm.sh setup-bun/install-bun.sh",
+    "pack:fleet": "npm pack ./packages/fleet"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

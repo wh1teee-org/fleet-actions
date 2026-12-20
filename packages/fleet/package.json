@@ -1,0 +1,36 @@
+{
+  "name": "@wh1teee/fleet",
+  "version": "2.0.0",
+  "description": "Fleet vNext shared toolchain configs and dynamic zero-hardcode runtime contract verifier",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wh1teee-org/fleet-actions.git",
+    "directory": "packages/fleet"
+  },
+  "bin": {
+    "fleet-verify": "./bin/fleet-verify.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs",
+    "./vitest": "./configs/vitest/fleet-vitest-profiles.mjs",
+    "./knip": "./configs/knip/fleet-knip.config.mjs",
+    "./react-doctor": "./configs/react-doctor/fleet-react-doctor.config.mjs",
+    "./oxlint": "./configs/oxlint/fleet-oxlint.json",
+    "./oxlint/source": "./configs/oxlint/fleet-oxlint-source.json",
+    "./oxlint/product": "./configs/oxlint/fleet-oxlint-product.json",
+    "./oxfmt": "./configs/oxfmt/fleet-oxfmt.json",
+    "./verify": "./src/verify.mjs",
+    "./verify-node-runtime": "./src/verify-node-runtime.mjs"
+  },
+  "files": [
+    "bin/",
+    "configs/",
+    "src/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

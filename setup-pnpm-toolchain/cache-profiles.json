@@ -1,0 +1,35 @@
+{
+  "docker-development": {
+    "gvs": true,
+    "store": "persistent-runtime-mount"
+  },
+  "docker-production": {
+    "buildkitCache": true,
+    "gvs": false,
+    "packageImportMethod": "copy",
+    "store": "/pnpm/store"
+  },
+  "ephemeral-hosted": {
+    "corepack": "${RUNNER_TEMP}/corepack",
+    "gvs": false,
+    "sharedWrites": false,
+    "store": "${RUNNER_TEMP}/pnpm-store"
+  },
+  "external-untrusted": {
+    "corepack": "${RUNNER_TEMP}/corepack",
+    "gvs": false,
+    "sharedWrites": false,
+    "store": "${RUNNER_TEMP}/pnpm-store"
+  },
+  "macos-local": {
+    "corepack": "${HOME}/Library/Caches/node/corepack",
+    "gvs": true,
+    "sharedWrites": true,
+    "store": "${HOME}/Library/Caches/pnpm/store"
+  },
+  "self-hosted-shared": {
+    "gvs": true,
+    "mode": "runner-env",
+    "sharedWrites": true
+  }
+}

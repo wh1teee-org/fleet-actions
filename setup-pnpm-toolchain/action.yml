@@ -1,0 +1,101 @@
+name: Setup fleet pnpm toolchain
+description: Activate exact Node.js, Corepack, and pnpm versions from native repository manifests and optional .fleet.json
+
+inputs:
+  workspace-dir:
+    description: Repository workspace, absolute or relative to github.workspace
+    required: false
+    default: .
+  cache-profile:
+    description: Optional cache profile override (self-hosted-shared, ephemeral-hosted, external-untrusted, macos-local)
+    required: false
+    default: ""
+  corepack-version:
+    description: Optional Corepack version override (falls back to .fleet.json overrides.corepack or default)
+    required: false
+    default: ""
+
+outputs:
+  workspace:
+    description: Absolute repository workspace
+    value: ${{ steps.workspace.outputs.workspace }}
+  node-version:
+    description: Exact resolved Node.js version
+    value: ${{ steps.resolve.outputs.node-version }}
+  pnpm-version:
+    description: Exact resolved pnpm version
+    value: ${{ steps.resolve.outputs.pnpm-version }}
+  corepack-version:
+    description: Exact resolved Corepack version
+    value: ${{ steps.resolve.outputs.corepack-version }}
+  cache-profile:
+    description: Resolved cache profile
+    value: ${{ steps.resolve.outputs.cache-profile }}
+  store-dir:
+    description: Resolved pnpm store directory
+    value: ${{ steps.resolve.outputs.store-dir }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve repository workspace
+      id: workspace
+      shell: bash
+      env:
+        FLEET_WORKSPACE_INPUT: ${{ inputs.workspace-dir }}
+      run: |
+        set -euo pipefail
+        workspace_input="${FLEET_WORKSPACE_INPUT:-.}"
+        if [[ "$workspace_input" = /* ]]; then
+          workspace="$workspace_input"
+        else
+          workspace="$GITHUB_WORKSPACE/$workspace_input"
+        fi
+        workspace="$(realpath -m "$workspace")"
+        if [[ ! -d "$workspace" || ! -f "$workspace/package.json" || ! -f "$workspace/.node-version" ]]; then
+          printf 'invalid workspace (requires package.json and .node-version): %s\n' "$workspace" >&2
+          exit 1
+        fi
+        printf 'workspace=%s\n' "$workspace" >> "$GITHUB_OUTPUT"
+
+    - name: Setup exact Node.js
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      with:
+        node-version-file: ${{ inputs.workspace-dir }}/.node-version
+        check-latest: false
+        package-manager-cache: false
+
+    - name: Resolve native toolchain manifests and verify Node.js runtime
+      id: resolve
+      shell: bash
+      env:
+        FLEET_CACHE_PROFILE_OVERRIDE: ${{ inputs.cache-profile }}
+        FLEET_COREPACK_VERSION_OVERRIDE: ${{ inputs.corepack-version }}
+        FLEET_WORKSPACE: ${{ steps.workspace.outputs.workspace }}
+      run: |
+        set -euo pipefail
+        node "$GITHUB_ACTION_PATH/resolve-toolchain.mjs" --github-output "$GITHUB_OUTPUT" --assert-node
+
+    - name: Bootstrap exact pnpm
+      shell: bash
+      env:
+        FLEET_CACHE_PROFILE: ${{ steps.resolve.outputs.cache-profile }}
+        FLEET_COREPACK_VERSION: ${{ steps.resolve.outputs.corepack-version }}
+        FLEET_NODE_VERSION: ${{ steps.resolve.outputs.node-version }}
+        FLEET_PACKAGE_MANAGER: ${{ steps.resolve.outputs.package-manager }}
+        FLEET_PNPM_VERSION: ${{ steps.resolve.outputs.pnpm-version }}
+        FLEET_WORKSPACE: ${{ steps.workspace.outputs.workspace }}
+      run: |
+        set -euo pipefail
+        "$GITHUB_ACTION_PATH/bootstrap-pnpm.sh"
+
+    - name: Verify Node.js, Corepack, pnpm and cache topology
+      shell: bash
+      env:
+        FLEET_EXPECTED_STORE_DIR: ${{ env.FLEET_PNPM_STORE_DIR }}
+        FLEET_CACHE_PROFILE_OVERRIDE: ${{ inputs.cache-profile }}
+        FLEET_COREPACK_VERSION_OVERRIDE: ${{ inputs.corepack-version }}
+        FLEET_WORKSPACE: ${{ steps.workspace.outputs.workspace }}
+      run: |
+        set -euo pipefail
+        node "$GITHUB_ACTION_PATH/resolve-toolchain.mjs" --assert-runtime --assert-pnpm

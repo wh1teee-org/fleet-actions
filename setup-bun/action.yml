@@ -1,0 +1,59 @@
+name: Setup fleet Bun runtime
+description: Resolve and activate exact Bun version from .bun-version, package.json, or .fleet.json with SHA-256 verification
+
+inputs:
+  workspace-dir:
+    description: Repository workspace, absolute or relative to github.workspace
+    required: false
+    default: .
+  bun-version:
+    description: Optional exact Bun version override
+    required: false
+    default: ""
+  bun-bin:
+    description: Optional path to a host preinstalled Bun binary to reuse if version matches
+    required: false
+    default: ""
+
+outputs:
+  bun-version:
+    description: Exact resolved Bun version
+    value: ${{ steps.resolve.outputs.bun-version }}
+  bun-bin:
+    description: Absolute path to the activated Bun binary
+    value: ${{ steps.install.outputs.bun-bin }}
+  cache-hit:
+    description: Whether a matching preinstalled or cached Bun binary was reused
+    value: ${{ steps.install.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve Bun version
+      id: resolve
+      shell: bash
+      env:
+        FLEET_WORKSPACE_INPUT: ${{ inputs.workspace-dir }}
+        FLEET_BUN_VERSION_OVERRIDE: ${{ inputs.bun-version }}
+        FLEET_BUN_BIN_INPUT: ${{ inputs.bun-bin }}
+      run: |
+        set -euo pipefail
+        workspace_input="${FLEET_WORKSPACE_INPUT:-.}"
+        if [[ "$workspace_input" = /* ]]; then
+          workspace="$workspace_input"
+        else
+          workspace="$GITHUB_WORKSPACE/$workspace_input"
+        fi
+        FLEET_WORKSPACE="$(realpath -m "$workspace")"
+        export FLEET_WORKSPACE
+        node "$GITHUB_ACTION_PATH/resolve-bun.mjs" --github-output "$GITHUB_OUTPUT"
+
+    - name: Activate or install exact Bun
+      id: install
+      shell: bash
+      env:
+        FLEET_BUN_VERSION: ${{ steps.resolve.outputs.bun-version }}
+        FLEET_BUN_BIN_INPUT: ${{ inputs.bun-bin }}
+      run: |
+        set -euo pipefail
+        "$GITHUB_ACTION_PATH/install-bun.sh"

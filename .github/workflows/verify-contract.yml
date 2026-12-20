@@ -1,0 +1,67 @@
+name: Verify Fleet Contract
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: Runner label for the verification job
+        required: false
+        type: string
+        default: ubuntu-latest
+      workspace-dir:
+        description: Relative workspace directory
+        required: false
+        type: string
+        default: .
+      cache-profile:
+        description: Optional cache profile override
+        required: false
+        type: string
+        default: ""
+      require-installed:
+        description: Require installed node_modules checks (e.g. TypeScript dual-package verification)
+        required: false
+        type: boolean
+        default: false
+      actions-ref:
+        description: Full 40-char commit SHA of wh1teee-org/fleet-actions to run
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify-contract:
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js from .node-version
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: ${{ inputs.workspace-dir }}/.node-version
+          check-latest: false
+          package-manager-cache: false
+
+      - name: Checkout pinned fleet-actions verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wh1teee-org/fleet-actions
+          ref: ${{ inputs.actions-ref }}
+          path: .fleet-actions-verifier
+          persist-credentials: false
+
+      - name: Run fleet-verify contract checks
+        shell: bash
+        env:
+          WORKSPACE_DIR: ${{ inputs.workspace-dir }}
+          REQUIRE_INSTALLED: ${{ inputs.require-installed }}
+        run: |
+          set -euo pipefail
+          args=(--mode all --repo-root "$WORKSPACE_DIR")
+          if [[ "$REQUIRE_INSTALLED" == "true" ]]; then
+            args+=(--require-installed)
+          fi
+          node .fleet-actions-verifier/packages/fleet/bin/fleet-verify.mjs "${args[@]}"
