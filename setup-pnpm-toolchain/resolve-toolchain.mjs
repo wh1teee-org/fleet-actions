@@ -2,7 +2,7 @@
 // Fleet vNext native-manifest toolchain resolver.
 // Reads .node-version, package.json, optional .fleet.json, and runner env vars.
 import { execFileSync } from "node:child_process";
-import { appendFile, readFile } from "node:fs/promises";
+import { appendFile, lstat, readFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -60,6 +60,51 @@ function expandPath(value, env) {
     /\$\{(HOME|RUNNER_TEMP)\}/gu,
     (_match, name) => requireString(env[name], name),
   );
+}
+
+async function isRealDirectory(candidate) {
+  if (!candidate) return false;
+  try {
+    const info = await lstat(candidate);
+    return info.isDirectory() && !info.isSymbolicLink();
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false;
+    throw error;
+  }
+}
+
+async function resolveSharedCorepackHome(env, resolvedStore, resolvedPhysical) {
+  const configured =
+    optionalString(env.FLEET_COREPACK_HOME) ||
+    optionalString(env.CI_COREPACK_HOME) ||
+    optionalString(env.COREPACK_HOME);
+  if (configured) return path.resolve(configured);
+
+  // Runners that inject PNPM_CONFIG_STORE_DIR / CACHE_PHYSICAL_ROOT without
+  // FLEET_COREPACK_HOME provide a shared sibling `corepack` directory beside `store`.
+  const candidates = [];
+  const physicalParent = path.dirname(resolvedPhysical);
+  candidates.push(path.join(physicalParent, "corepack"));
+  if (path.basename(physicalParent) === "store-views") {
+    candidates.push(path.join(path.dirname(physicalParent), "corepack"));
+  }
+  const storeParent = path.dirname(resolvedStore);
+  if (path.basename(storeParent) === "store-views") {
+    candidates.push(path.join(path.dirname(storeParent), "corepack"));
+  } else {
+    candidates.push(path.join(storeParent, "corepack"));
+  }
+  const cacheRoot = optionalString(env.FLEET_CACHE_ROOT) || optionalString(env.CACHE_PHYSICAL_ROOT);
+  if (cacheRoot) {
+    candidates.push(path.join(path.resolve(cacheRoot), "pnpm", "corepack"));
+  }
+
+  for (const candidate of new Set(candidates)) {
+    if (await isRealDirectory(candidate)) {
+      return candidate;
+    }
+  }
+  return expandPath("${RUNNER_TEMP}/corepack", env);
 }
 
 export function extractPnpmVersion(packageManifest) {
@@ -132,10 +177,6 @@ export async function resolveCachePlan(requestedProfile, env = process.env) {
     optionalString(env.FLEET_PNPM_PHYSICAL_STORE_DIR) ||
     optionalString(env.CI_PNPM_PHYSICAL_STORE_DIR) ||
     configuredStore;
-  const configuredCorepack =
-    optionalString(env.FLEET_COREPACK_HOME) ||
-    optionalString(env.CI_COREPACK_HOME) ||
-    optionalString(env.COREPACK_HOME);
 
   // Degrade cleanly to ephemeral-hosted whenever no shared store env var is injected
   // (e.g., GitHub-hosted runners OR Docker container jobs running on self-hosted runners).
@@ -153,15 +194,17 @@ export async function resolveCachePlan(requestedProfile, env = process.env) {
       shared: ephemeral.sharedWrites,
     };
   }
-  const corepackHome = configuredCorepack || expandPath("${RUNNER_TEMP}/corepack", env);
+  const resolvedStore = path.resolve(configuredStore);
+  const resolvedPhysical = path.resolve(configuredPhysical);
+  const corepackHome = await resolveSharedCorepackHome(env, resolvedStore, resolvedPhysical);
   const gvsDisabled = env.FLEET_DISABLE_GVS === "1" || env.PNPM_CONFIG_ENABLE_GLOBAL_VIRTUAL_STORE === "false";
   return {
     cacheProfile: effectiveProfile,
     effectiveMode: "self-hosted-shared",
     enableGlobalVirtualStore: !gvsDisabled,
-    storeDir: path.resolve(configuredStore),
-    physicalStoreDir: path.resolve(configuredPhysical),
-    corepackHome: path.resolve(corepackHome),
+    storeDir: resolvedStore,
+    physicalStoreDir: resolvedPhysical,
+    corepackHome,
     shared: true,
   };
 }

@@ -14,9 +14,9 @@ cd "$FLEET_WORKSPACE"
 
 export FLEET_CACHE_PROFILE_OVERRIDE="$FLEET_CACHE_PROFILE"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-IFS=$'\t' read -r planned_corepack planned_store planned_physical_store planned_gvs planned_shared planned_mode < <(
-  node "$script_dir/resolve-toolchain.mjs" --bootstrap-plan
-)
+bootstrap_plan="$(node "$script_dir/resolve-toolchain.mjs" --bootstrap-plan)"
+IFS=$'\t' read -r planned_corepack planned_store planned_physical_store planned_gvs planned_shared planned_mode <<< "$bootstrap_plan"
+: "${planned_corepack:?}" "${planned_store:?}" "${planned_physical_store:?}" "${planned_gvs:?}" "${planned_shared:?}" "${planned_mode:?}"
 
 enable_gvs="$planned_gvs"
 corepack_home="$planned_corepack"
@@ -84,12 +84,19 @@ if [[ -n "$host_bootstrap" ]]; then
   if [[ "$store_dir" != "$physical_store_dir" ]]; then
     host_bootstrap_args=(--access-only)
   fi
+  host_bootstrap_status=0
   env \
     COREPACK_HOME="$corepack_home" \
     COREPACK_VERSION="$FLEET_COREPACK_VERSION" \
     PNPM_VERSION="$FLEET_PNPM_VERSION" \
     STORE_DIR="$physical_store_dir" \
-    "$host_bootstrap" "${host_bootstrap_args[@]}"
+    "$host_bootstrap" "${host_bootstrap_args[@]}" || host_bootstrap_status=$?
+  if (( host_bootstrap_status != 0 )); then
+    printf 'bootstrap-pnpm: host bootstrap failed (exit=%s helper=%s args=%q corepack_home=%s store_dir=%s physical_store_dir=%s)\n' \
+      "$host_bootstrap_status" "$host_bootstrap" "${host_bootstrap_args[*]:-<none>}" \
+      "$corepack_home" "$store_dir" "$physical_store_dir" >&2
+    exit "$host_bootstrap_status"
+  fi
 fi
 
 corepack_cmd=(corepack)

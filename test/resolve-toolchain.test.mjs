@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -170,4 +170,137 @@ test("bootstrap-pnpm.sh --plan-only produces JSON plan using runner env vars", a
   assert.equal(plan.storeDir, "/tmp/cache/pnpm/store-views/1000");
   assert.equal(plan.physicalStoreDir, "/tmp/cache/pnpm/store");
   assert.equal(plan.enableGlobalVirtualStore, true);
+});
+
+test("resolveToolchain and bootstrap-pnpm.sh discover shared sibling corepack when runner omits FLEET_COREPACK_HOME", async (t) => {
+  const nodeVersion = process.versions.node;
+  const workspace = await createWorkspace(t, {
+    nodeVersion,
+    fleet: { schemaVersion: 3, cacheProfile: "work-pc-trusted" },
+  });
+  const cacheRoot = await mkdtemp(path.join(os.tmpdir(), "fleet-shared-cache-"));
+  const runnerTemp = await mkdtemp(path.join(os.tmpdir(), "fleet-shared-temp-"));
+  const binDir = await mkdtemp(path.join(os.tmpdir(), "fleet-shared-bin-"));
+  const githubEnv = path.join(runnerTemp, "github.env");
+  const githubPath = path.join(runnerTemp, "github.path");
+  t.after(() =>
+    Promise.all([
+      rm(cacheRoot, { recursive: true, force: true }),
+      rm(runnerTemp, { recursive: true, force: true }),
+      rm(binDir, { recursive: true, force: true }),
+    ]),
+  );
+
+  const physicalStore = path.join(cacheRoot, "pnpm", "store");
+  const sharedCorepack = path.join(cacheRoot, "pnpm", "corepack");
+  const uidView = path.join(cacheRoot, "pnpm", "store-views", String(process.getuid()));
+  await Promise.all([
+    mkdir(physicalStore, { recursive: true }),
+    mkdir(sharedCorepack, { recursive: true }),
+    mkdir(uidView, { recursive: true }),
+    writeFile(githubEnv, ""),
+    writeFile(githubPath, ""),
+  ]);
+
+  const plan = await resolveToolchain({
+    workspace,
+    env: {
+      RUNNER_ENVIRONMENT: "self-hosted",
+      RUNNER_TEMP: runnerTemp,
+      CACHE_PHYSICAL_ROOT: cacheRoot,
+      PNPM_CONFIG_STORE_DIR: physicalStore,
+      FLEET_CACHE_PROFILE_OVERRIDE: "work-pc-trusted",
+    },
+  });
+  assert.equal(plan.effectiveMode, "self-hosted-shared");
+  assert.equal(plan.corepackHome, sharedCorepack);
+  assert.equal(plan.storeDir, physicalStore);
+
+  const mockBootstrap = path.join(binDir, "mock-pnpm-bootstrap");
+  await writeFile(
+    mockBootstrap,
+    [
+      "#!/usr/bin/env bash",
+      "set -euo pipefail",
+      'test "${1:-}" = "--access-only"',
+      `test "$COREPACK_HOME" = ${JSON.stringify(sharedCorepack)}`,
+      `test "$STORE_DIR" = ${JSON.stringify(physicalStore)}`,
+    ].join("\n") + "\n",
+  );
+  await chmod(mockBootstrap, 0o755);
+
+  const mockCorepack = path.join(binDir, "corepack");
+  await writeFile(
+    mockCorepack,
+    [
+      "#!/usr/bin/env bash",
+      "set -euo pipefail",
+      'if [[ "${1:-}" == "--version" ]]; then echo "0.36.0"; exit 0; fi',
+      'if [[ "${1:-}" == "pnpm@12.18.0" && "${2:-}" == "--version" ]]; then echo "12.18.0"; exit 0; fi',
+      "exit 1",
+    ].join("\n") + "\n",
+  );
+  await chmod(mockCorepack, 0o755);
+
+  await execFileAsync(
+    "bash",
+    [path.join(ROOT, "setup-pnpm-toolchain/bootstrap-pnpm.sh")],
+    {
+      env: {
+        PATH: `${binDir}:${path.dirname(process.execPath)}:${process.env.PATH ?? ""}`,
+        HOME: runnerTemp,
+        RUNNER_ENVIRONMENT: "self-hosted",
+        RUNNER_TEMP: runnerTemp,
+        GITHUB_ENV: githubEnv,
+        GITHUB_PATH: githubPath,
+        CACHE_PHYSICAL_ROOT: cacheRoot,
+        PNPM_CONFIG_STORE_DIR: physicalStore,
+        FLEET_PNPM_BOOTSTRAP: mockBootstrap,
+        FLEET_CACHE_PROFILE: "work-pc-trusted",
+        FLEET_COREPACK_VERSION: "0.36.0",
+        FLEET_NODE_VERSION: nodeVersion,
+        FLEET_PACKAGE_MANAGER: "pnpm@12.18.0",
+        FLEET_PNPM_VERSION: "12.18.0",
+        FLEET_WORKSPACE: workspace,
+      },
+    },
+  );
+
+  const envContents = await readFile(githubEnv, "utf8");
+  assert.match(envContents, new RegExp(`^COREPACK_HOME=${sharedCorepack}$`, "m"));
+  assert.match(envContents, new RegExp(`^FLEET_PNPM_STORE_DIR=${uidView}$`, "m"));
+  assert.match(envContents, new RegExp(`^FLEET_PNPM_PHYSICAL_STORE_DIR=${physicalStore}$`, "m"));
+
+  const failingBootstrap = path.join(binDir, "failing-bootstrap");
+  await writeFile(failingBootstrap, "#!/usr/bin/env bash\nexit 1\n");
+  await chmod(failingBootstrap, 0o755);
+  await assert.rejects(
+    execFileAsync(
+      "bash",
+      [path.join(ROOT, "setup-pnpm-toolchain/bootstrap-pnpm.sh")],
+      {
+        env: {
+          PATH: `${binDir}:${path.dirname(process.execPath)}:${process.env.PATH ?? ""}`,
+          HOME: runnerTemp,
+          RUNNER_ENVIRONMENT: "self-hosted",
+          RUNNER_TEMP: runnerTemp,
+          GITHUB_ENV: githubEnv,
+          GITHUB_PATH: githubPath,
+          CACHE_PHYSICAL_ROOT: cacheRoot,
+          PNPM_CONFIG_STORE_DIR: physicalStore,
+          FLEET_PNPM_BOOTSTRAP: failingBootstrap,
+          FLEET_CACHE_PROFILE: "work-pc-trusted",
+          FLEET_COREPACK_VERSION: "0.36.0",
+          FLEET_NODE_VERSION: nodeVersion,
+          FLEET_PACKAGE_MANAGER: "pnpm@12.18.0",
+          FLEET_PNPM_VERSION: "12.18.0",
+          FLEET_WORKSPACE: workspace,
+        },
+      },
+    ),
+    (error) => {
+      assert.match(error.stderr, /bootstrap-pnpm: host bootstrap failed \(exit=1/);
+      return true;
+    },
+  );
 });
