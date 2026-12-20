@@ -1,0 +1,16 @@
+name: Finalize fleet job temp
+description: Remove the exact private managed-cache temp directory created for this job
+
+inputs:
+  path:
+    description: Exact fleet job temp directory
+    required: true
+  root:
+    description: Exact managed temp root directory containing the job temp directory
+    required: true
+
+runs:
+  using: node24
+  main: register.mjs
+  post: cleanup.mjs
+  post-if: always()
